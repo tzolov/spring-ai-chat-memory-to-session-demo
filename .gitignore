@@ -1,0 +1,9 @@
+target/
+.env
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+.vscode/
+bin/
