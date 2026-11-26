@@ -18,10 +18,12 @@ import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.MessageType;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
+import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.session.EventFilter;
 import org.springframework.ai.session.SessionEvent;
 import org.springframework.ai.session.SessionService;
 import org.springframework.ai.session.advisor.SessionAdvisors;
+import org.springframework.ai.session.compaction.ChatModelSummarizer;
 import org.springframework.ai.session.compaction.CompactionBoundary;
 import org.springframework.ai.session.compaction.TurnCountTrigger;
 import org.springframework.ai.session.compaction.WindowCompactionStrategy;
@@ -57,10 +59,11 @@ public class ChatMemoryToSessionApplication {
 	}
 
 	@Bean
-	CommandLineRunner demo(ChatClient.Builder chatClientBuilder, SessionService sessionService) {
+	CommandLineRunner demo(ChatClient.Builder chatClientBuilder, SessionService sessionService, ChatModel chatModel) {
 		return args -> {
 			before(chatClientBuilder.clone());
 			after(chatClientBuilder.clone(), sessionService);
+			afterWithSummary(chatClientBuilder.clone(), sessionService, chatModel);
 		};
 	}
 
@@ -119,6 +122,43 @@ public class ChatMemoryToSessionApplication {
 		printLog(sessionService, sessionId);
 	}
 
+	/** After, with a summary: what a compaction takes out of the view is summarized, and there is no recall tool. */
+	void afterWithSummary(ChatClient.Builder chatClientBuilder, SessionService sessionService, ChatModel chatModel) {
+		System.out.println("\n=== AFTER, WITH A SUMMARY: session memory, compacted to a summary and the last 2 turns");
+
+		ChatClient chatClient = chatClientBuilder // @formatter:off
+			.defaultSystem(SYSTEM)
+			.defaultTools(new WeatherTools())
+			.defaultAdvisors(SessionAdvisors.builder(sessionService)
+				.compaction(new TurnCountTrigger(2),
+					WindowCompactionStrategy.builder()
+						.lastTurns(2)
+						// a model call summarizes the turns that leave the view
+						.summarizer(ChatModelSummarizer.builder(chatModel).build())
+						.build())
+				.build())
+			.build(); // @formatter:on
+
+		String sessionId = UUID.randomUUID().toString();
+		for (String text : CONVERSATION) {
+			String answer = chatClient.prompt()
+				.user(text)
+				.advisors(SessionAdvisors.session(sessionId))
+				.call()
+				.content();
+			print(text, answer);
+		}
+
+		printLog(sessionService, sessionId);
+
+		// the summary that is in the view: a synthetic assistant message
+		sessionService.getEvents(sessionId, EventFilter.active())
+			.stream()
+			.filter(event -> event.isSynthetic() && event.getMessageType() == MessageType.ASSISTANT)
+			.findFirst()
+			.ifPresent(summary -> System.out.println("\nThe summary in the view:\n" + summary.getMessage().getText()));
+	}
+
 	/** Prints the whole log by turn, and marks the events that are in the view, the part sent to the model. */
 	static void printLog(SessionService sessionService, String sessionId) {
 		List<SessionEvent> log = sessionService.getEvents(sessionId);
@@ -131,27 +171,29 @@ public class ChatMemoryToSessionApplication {
 		Map<String, Integer> turnOf = new HashMap<>();
 		int turns = 0;
 		for (SessionEvent event : log) {
-			if (event.hasMessage() && event.getMessageType() == MessageType.USER) {
+			if (event.hasMessage() && !event.isSynthetic() && event.getMessageType() == MessageType.USER) {
 				turns++;
 			}
 			turnOf.put(event.getId(), turns);
 		}
 		List<Integer> turnsInView = log.stream()
-			.filter(event -> view.contains(event.getId()))
+			.filter(event -> view.contains(event.getId()) && !event.isSynthetic())
 			.map(event -> turnOf.get(event.getId()))
 			.distinct()
 			.toList();
-		System.out.println("\nThe session log: " + log.size() + " events in " + turns + " turns. The view holds turns "
+		boolean summaryInView = log.stream().anyMatch(event -> view.contains(event.getId()) && event.isSynthetic());
+		System.out.println("\nThe session log: " + log.size() + " events in " + turns + " turns. The view holds "
+				+ (summaryInView ? "a summary and " : "") + "turns "
 				+ turnsInView.stream().map(String::valueOf).collect(Collectors.joining(" and ")) + ".\n");
 
 		int printedTurn = 0;
 		for (SessionEvent event : log) {
 			int turn = turnOf.get(event.getId());
-			boolean firstOfTurn = event.hasMessage() && turn != printedTurn;
+			boolean firstOfTurn = event.hasMessage() && !event.isSynthetic() && turn != printedTurn;
 			printedTurn = firstOfTurn ? turn : printedTurn;
 			String content = event.hasMessage() ? line(event.getMessage()) : compaction(event, turnOf);
-			System.out.println(String.format("%-8s%-6s%s", firstOfTurn ? "turn " + turn : "",
-					view.contains(event.getId()) ? "view" : "", content));
+			String label = event.isSynthetic() ? "summary" : firstOfTurn ? "turn " + turn : "";
+			System.out.println(String.format("%-8s%-6s%s", label, view.contains(event.getId()) ? "view" : "", content));
 		}
 	}
 
